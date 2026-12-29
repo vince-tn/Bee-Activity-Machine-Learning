@@ -1,4 +1,6 @@
 import os
+from itertools import combinations
+from math import comb
 import numpy as np
 import pandas as pd
 import matplotlib.pyplot as plt
@@ -9,7 +11,7 @@ import xgboost as xgb
 from xgboost import XGBClassifier
 import graphviz
 from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
-from sklearn.metrics import accuracy_score, roc_curve, auc
+from sklearn.metrics import f1_score, roc_curve, auc
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.neural_network import MLPClassifier
 from sklearn.pipeline import make_pipeline
@@ -17,7 +19,6 @@ from sklearn.preprocessing import StandardScaler
 from sklearn.inspection import PartialDependenceDisplay
 from sklearn.calibration import CalibrationDisplay
 from lime import lime_tabular
-from sklearn.metrics import classification_report
 from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
 
 
@@ -27,8 +28,13 @@ MIN_HOUR_MINUTES = 30
 FULL_DAY_HOURS = 10
 MIN_TRAINING_DAYS = 5
 CV_FOLDS = 5
+MIN_HIVES = 2
+MAX_SHUFFLES = 10000
+ONLINE = 'Online'
 FEATURES = ['hour', 'relative_activity']
 BEE_NAMES = {1: "Apis Cerana", 2: "Apis Mellifera"}
+UNNAMED_HIVES = {1: "Cerana hive", 2: "Mellifera hive"}
+HIVE_DAY = ['bee type', 'hive', 'day']
 
 SUMMARY_FOLDER = None
 root = None
@@ -39,41 +45,58 @@ models_trained = False
 def load_events(csv_files):
     frames = []
     for file in csv_files:
-        df = pd.read_csv(file)
+        df = pd.read_csv(file, dtype={'hive': str})
         name = os.path.basename(file)
-        if 'date' in df.columns:
-            df['day'] = df['date'].astype(str)
-        elif 'day' in df.columns:
-            df['day'] = name + ":" + df['day'].astype(str)
+        if 'day' in df.columns:
+            day = name + ":" + df['day'].astype(str)
         else:
-            df['day'] = name
+            day = pd.Series(name, index=df.index)
+        if 'date' in df.columns:
+            day = df['date'].astype(str).where(df['date'].notna(), day)
+        df['day'] = day
+        if 'bee type' not in df.columns:
+            df['bee type'] = 0
+        unnamed = df['bee type'].map(UNNAMED_HIVES).fillna("Hive")
+        df['hive'] = df['hive'].fillna(unnamed) if 'hive' in df.columns else unnamed
         frames.append(df)
     return pd.concat(frames, ignore_index=True)
 
 
 def minute_counts(events):
     df = events.dropna(subset=['time', 'in or out']).copy()
-    if 'bee type' not in df.columns:
-        df['bee type'] = 0
     df['in or out'] = df['in or out'].astype(str).str.strip()
+    df = df[df['in or out'].isin(['In', 'Out', ONLINE])]
     times = pd.to_datetime(df['time'], format="%H:%M:%S")
     df = df[(times.dt.hour >= START_HOUR) & (times.dt.hour < END_HOUR)].copy()
+    if df.empty:
+        raise ValueError(f"The selected files have no activity between {START_HOUR}:00 and {END_HOUR}:00.")
+    species = df.groupby('hive')['bee type'].nunique()
+    mixed = ", ".join(species[species > 1].index)
+    if mixed:
+        raise ValueError(f"Recorded as both species: {mixed}. Correct the bee type in a copy of the files, then try again.")
     times = times[df.index]
     df['minute_of_day'] = (times.dt.hour * 60 + times.dt.minute).astype(int)
 
-    counts = (df.groupby(['bee type', 'day', 'minute_of_day', 'in or out']).size()
+    counts = (df.groupby(HIVE_DAY + ['minute_of_day', 'in or out']).size()
                 .unstack('in or out', fill_value=0))
     for column in ['In', 'Out']:
         if column not in counts.columns:
             counts[column] = 0
     counts = counts[['In', 'Out']]
 
-    spans = df.groupby('day')['minute_of_day'].agg(['min', 'max'])
-    grid = [(bee_type, day, minute)
-            for bee_type in sorted(df['bee type'].unique())
-            for day, (first, last) in spans.iterrows()
-            for minute in range(first, last + 1)]
-    grid = pd.MultiIndex.from_tuples(grid, names=['bee type', 'day', 'minute_of_day'])
+    df['tracked'] = df['in or out'].eq(ONLINE)
+    tracked = df.groupby(HIVE_DAY)['tracked'].any()
+    untracked_days = tracked[~tracked].index.get_level_values('day')
+    spans = df[df['day'].isin(untracked_days)].groupby('day')['minute_of_day'].agg(['min', 'max'])
+    grid = []
+    for key, minutes in df.groupby(HIVE_DAY)['minute_of_day']:
+        if tracked[key]:
+            recorded = np.sort(minutes.unique())
+        else:
+            first, last = spans.loc[key[2]]
+            recorded = range(first, last + 1)
+        grid.extend((*key, minute) for minute in recorded)
+    grid = pd.MultiIndex.from_tuples(grid, names=HIVE_DAY + ['minute_of_day'])
     counts = counts.reindex(grid, fill_value=0).reset_index()
     counts['hour'] = counts['minute_of_day'] // 60
     counts['minute'] = counts['minute_of_day'] % 60
@@ -84,19 +107,19 @@ def summarize_minutes(counts):
     return (counts.groupby(['bee type', 'hour', 'minute'])
                   .agg(in_sum=('In', 'sum'), in_median=('In', 'median'), in_std=('In', 'std'),
                        out_sum=('Out', 'sum'), out_median=('Out', 'median'), out_std=('Out', 'std'),
-                       days=('day', 'nunique'))
+                       days=('day', 'nunique'), hives=('hive', 'nunique'))
                   .reset_index())
 
 
 def hourly_pattern(counts):
     df = counts.assign(total=counts['In'] + counts['Out'])
-    daily_average = df.groupby(['bee type', 'day'])['total'].transform('mean')
+    daily_average = df.groupby(HIVE_DAY)['total'].transform('mean')
     df['relative_activity'] = df['total'] / daily_average.replace(0, np.nan)
-    pattern = (df.groupby(['bee type', 'day', 'hour'])
+    pattern = (df.groupby(HIVE_DAY + ['hour'])
                  .agg(relative_activity=('relative_activity', 'mean'), minutes=('total', 'size'))
                  .reset_index())
     pattern = pattern[pattern['minutes'] >= MIN_HOUR_MINUTES].dropna(subset=['relative_activity'])
-    pattern['hours_recorded'] = pattern.groupby(['bee type', 'day'])['hour'].transform('nunique')
+    pattern['hours_recorded'] = pattern.groupby(HIVE_DAY)['hour'].transform('nunique')
     return pattern.reset_index(drop=True)
 
 
@@ -119,18 +142,103 @@ def build_models():
     return {'XGB': xgb_model, 'RF': rf_model, 'MLP': mlp_model}
 
 
-def cross_validate_days(X, y, hive_days, folds):
+def holdout_folds(pattern):
+    hives = pattern.groupby('bee type')['hive'].unique()
+    fewest = min(len(names) for names in hives)
+    if fewest < MIN_HIVES:
+        splitter = StratifiedGroupKFold(n_splits=CV_FOLDS, shuffle=True, random_state=42)
+        return list(splitter.split(pattern, pattern['bee type'], pattern['day'])), False
+
+    fold_of = {(bee_type, name): position % fewest
+               for bee_type, names in hives.items()
+               for position, name in enumerate(sorted(names))}
+    fold = np.array([fold_of[key] for key in zip(pattern['bee type'], pattern['hive'])])
+    return [(np.flatnonzero(fold != i), np.flatnonzero(fold == i)) for i in range(fewest)], True
+
+
+def evaluate_models(pattern, folds):
+    X = feature_frame(pattern)
+    y = pattern['bee type'] - 1
+    heldout = pattern[HIVE_DAY + ['hour', 'relative_activity']].copy()
     results = {}
     for name, model in build_models().items():
-        probabilities = cross_val_predict(model, X, y, cv=folds, method='predict_proba')[:, 1]
-        correct = (probabilities >= 0.5) == (y == 1)
-        daily = pd.DataFrame({'hive_day': hive_days, 'probability': probabilities, 'truth': y}).groupby('hive_day').mean()
+        heldout[name] = cross_val_predict(model, X, y, cv=folds, method='predict_proba')[:, 1]
+        correct = (heldout[name] >= 0.5) == (y == 1)
+        days = heldout.groupby(HIVE_DAY)[name].mean().reset_index()
+        hives = days.groupby(['bee type', 'hive'])[name].mean().reset_index()
+        scores = np.array([correct.iloc[test_idx].mean() for _, test_idx in folds])
+        false_positives, true_positives, _ = roc_curve(y, heldout[name])
         results[name] = {
-            'scores': np.array([correct.iloc[test_idx].mean() for _, test_idx in folds]),
-            'day_accuracy': float(((daily['probability'] >= 0.5) == (daily['truth'] == 1)).mean()),
-            'hive_days': len(daily),
+            'accuracy': scores.mean(),
+            'accuracy_std': scores.std(),
+            'f1': f1_score(y, heldout[name] >= 0.5, average='weighted'),
+            'auc': auc(false_positives, true_positives),
+            'days_right': int(((days[name] >= 0.5) == (days['bee type'] == 2)).sum()),
+            'days_total': len(days),
+            'hives_right': int(((hives[name] >= 0.5) == (hives['bee type'] == 2)).sum()),
+            'hives_total': len(hives),
         }
-    return results
+    return heldout, results
+
+
+def species_difference(pattern):
+    days = pattern.pivot_table(index=HIVE_DAY, columns='hour', values='relative_activity')
+    hives = days.groupby(level=['bee type', 'hive']).mean().dropna(axis=1)
+    curves = hives.to_numpy()
+    mellifera = np.flatnonzero(hives.index.get_level_values('bee type') == 2)
+    total, chosen = len(curves), len(mellifera)
+
+    def distance(group):
+        inside = np.isin(np.arange(total), group)
+        return np.linalg.norm(curves[inside].mean(axis=0) - curves[~inside].mean(axis=0))
+
+    if comb(total, chosen) <= MAX_SHUFFLES:
+        groups = combinations(range(total), chosen)
+    else:
+        rng = np.random.default_rng(42)
+        groups = [mellifera] + [rng.permutation(total)[:chosen] for _ in range(MAX_SHUFFLES - 1)]
+    distances = np.array([distance(list(group)) for group in groups])
+    lowest = (2 if chosen * 2 == total else 1) / comb(total, chosen)
+    return float(np.mean(distances >= distance(mellifera) - 1e-9)), lowest
+
+
+def results_table(results, pattern, by_hive):
+    hives = pattern.groupby('bee type')['hive'].nunique()
+    table = pd.DataFrame.from_dict(results, orient='index').rename_axis('model').reset_index()
+    table.insert(1, 'tested_on', 'unseen hives' if by_hive else 'unseen days of the same hives')
+    table.insert(2, 'cerana_hives', hives[1])
+    table.insert(3, 'mellifera_hives', hives[2])
+    if by_hive:
+        table['species_difference_p'] = species_difference(pattern)[0]
+    else:
+        table = table.drop(columns=['hives_right', 'hives_total'])
+    return table
+
+
+def results_message(results, pattern, by_hive):
+    hives = pattern.groupby('bee type')['hive'].nunique()
+    hive_days = pattern.groupby(HIVE_DAY).ngroups
+    lines = [f"Trained on {hive_days} hive-days from {hives[1]} Cerana and {hives[2]} Mellifera hives.", ""]
+    if by_hive:
+        lines += ["Each hive was tested by models that never saw it.", "", "Hives identified correctly:"]
+        lines += [f"{name}: {r['hives_right']} of {r['hives_total']}" for name, r in results.items()]
+        p_value, lowest = species_difference(pattern)
+        lines += ["", f"Difference between the species' daily patterns: p = {p_value:.3f}"]
+        if lowest > 0.05:
+            lines.append(f"With this few hives, p cannot go below {lowest:.2f}. Record at least 4 hives per species.")
+        else:
+            lines.append("Below 0.05 is usually taken as a real difference.")
+    else:
+        lines += ["Only one hive was recorded for at least one species, so these scores show how well "
+                  "the hives can be told apart, not the species. "
+                  f"Record at least {MIN_HIVES} hives per species to test the species.", "",
+                  "Each day was tested by models that never saw it."]
+    lines += ["", "Days identified correctly:"]
+    lines += [f"{name}: {r['days_right']} of {r['days_total']}" for name, r in results.items()]
+    lines += ["", "Hourly scores:"]
+    lines += [f"{name}: Cross Validation Accuracy {r['accuracy']:.2f} (+/- {r['accuracy_std']:.2f}), "
+              f"F1 {r['f1']:.2f}, AUC-ROC {r['auc']:.2f}" for name, r in results.items()]
+    return "\n".join(lines)
 
 
 def summarize_data():
@@ -209,8 +317,10 @@ def merge_and_classify_data():
         bee1_df.to_csv(bee1_file, index=False)
         bee2_df.to_csv(bee2_file, index=False)
 
-        bee1_hourly = pd.to_datetime(bee1_df['time'], format="%H:%M:%S").dt.hour.value_counts().sort_index()
-        bee2_hourly = pd.to_datetime(bee2_df['time'], format="%H:%M:%S").dt.hour.value_counts().sort_index()
+        crossings = combined_df[combined_df['in or out'].astype(str).str.strip() != ONLINE]
+        hours = pd.to_datetime(crossings['time'], format="%H:%M:%S").dt.hour
+        bee1_hourly = hours[crossings["bee type"] == 1].value_counts().sort_index()
+        bee2_hourly = hours[crossings["bee type"] == 2].value_counts().sort_index()
 
         status_var.set("⏳ Classifying Data ⏳")
         root.update_idletasks()
@@ -268,7 +378,7 @@ def merge_data():
 
 def train_models():
     try:
-        global y_test, xgb_preds, rf_preds, mlp_preds, xgb_model, rf_model, mlp_model, X_train, X_test, models_trained
+        global X, y, heldout, xgb_model, rf_model, mlp_model, models_trained
         status_var.set("⏳ Training in Progress ⏳")
         root.update_idletasks()
         daily_counts_file = os.path.join(SUMMARY_FOLDER, "daily_counts.csv")
@@ -277,84 +387,48 @@ def train_models():
             messagebox.showerror("Training", "daily_counts.csv not found. Please run Summarize Data on the daily CSV files first.")
             return
 
-        pattern = hourly_pattern(pd.read_csv(daily_counts_file, dtype={'day': str}))
-        pattern = pattern[pattern['bee type'].isin([1, 2])]
-        all_days = pattern['day'].nunique()
-        pattern = pattern[pattern['hours_recorded'] >= FULL_DAY_HOURS].reset_index(drop=True)
-        used_days = pattern['day'].nunique()
-        days_per_hive = [pattern.loc[pattern['bee type'] == bee_type, 'day'].nunique() for bee_type in (1, 2)]
-
-        if min(days_per_hive) < MIN_TRAINING_DAYS:
-            messagebox.showerror("Training", f"Training needs at least {MIN_TRAINING_DAYS} days per hive with "
-                                 f"{FULL_DAY_HOURS} or more hours recorded.\n\n"
-                                 f"Found: Cerana {days_per_hive[0]}, Mellifera {days_per_hive[1]}.")
+        counts = pd.read_csv(daily_counts_file, dtype={'day': str, 'hive': str})
+        if 'hive' not in counts.columns:
+            messagebox.showerror("Training", "daily_counts.csv was made by an older version. Run Summarize Data again.")
             return
 
+        pattern = hourly_pattern(counts)
+        pattern = pattern[pattern['bee type'].isin([1, 2]) & (pattern['hours_recorded'] >= FULL_DAY_HOURS)]
+        pattern = pattern.reset_index(drop=True)
+        days = [pattern.loc[pattern['bee type'] == bee_type, 'day'].nunique() for bee_type in (1, 2)]
+
+        if min(days) < MIN_TRAINING_DAYS:
+            messagebox.showerror("Training", f"Training needs at least {MIN_TRAINING_DAYS} days per species with "
+                                 f"{FULL_DAY_HOURS} or more hours recorded.\n\n"
+                                 f"Found: Cerana {days[0]}, Mellifera {days[1]}.")
+            return
+
+        folds, by_hive = holdout_folds(pattern)
+        heldout, results = evaluate_models(pattern, folds)
         X = feature_frame(pattern)
         y = pattern['bee type'] - 1
-        hive_days = pattern['bee type'].astype(str) + ":" + pattern['day']
-
-        splitter = StratifiedGroupKFold(n_splits=CV_FOLDS, shuffle=True, random_state=42)
-        folds = list(splitter.split(X, y, pattern['day']))
-        train_idx, test_idx = folds[0]
-        X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
-        y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
 
         models = build_models()
+        for name, model in models.items():
+            model.fit(X, y)
+            model.tested_on_unseen_hives = by_hive
+            joblib.dump(model, os.path.join(SUMMARY_FOLDER, f"{name.lower()}_model.pkl"))
         xgb_model, rf_model, mlp_model = models['XGB'], models['RF'], models['MLP']
-        xgb_model.fit(X_train, y_train)
-        rf_model.fit(X_train, y_train)
-        mlp_model.fit(X_train, y_train)
 
-        xgb_preds = xgb_model.predict(X_test)
-        rf_preds = rf_model.predict(X_test)
-        mlp_preds = mlp_model.predict(X_test)
+        results_table(results, pattern, by_hive).to_csv(os.path.join(SUMMARY_FOLDER, "training_results.csv"), index=False)
+        heldout.to_csv(os.path.join(SUMMARY_FOLDER, "heldout_predictions.csv"), index=False)
 
-        acc_xgb = accuracy_score(y_test, xgb_preds)
-        acc_rf = accuracy_score(y_test, rf_preds)
-        acc_mlp = accuracy_score(y_test, mlp_preds)
-
-        xgb_model_path = os.path.join(SUMMARY_FOLDER, "xgb_model.pkl")
-        rf_model_path = os.path.join(SUMMARY_FOLDER, "rf_model.pkl")
-        mlp_model_path = os.path.join(SUMMARY_FOLDER, "mlp_model.pkl")
-        joblib.dump(xgb_model, xgb_model_path)
-        joblib.dump(rf_model, rf_model_path)
-        joblib.dump(mlp_model, mlp_model_path)
-
-        cv_results = cross_validate_days(X, y, hive_days, folds)
-
-        xgb_probs = xgb_model.predict_proba(X_test)[:, 1]
-        rf_probs = rf_model.predict_proba(X_test)[:, 1]
-        mlp_probs = mlp_model.predict_proba(X_test)[:, 1]
-
-        fpr_xgb, tpr_xgb, _ = roc_curve(y_test, xgb_probs)
-        roc_auc_xgb = auc(fpr_xgb, tpr_xgb)
-
-        fpr_rf, tpr_rf, _ = roc_curve(y_test, rf_probs)
-        roc_auc_rf = auc(fpr_rf, tpr_rf)
-
-        fpr_mlp, tpr_mlp, _ = roc_curve(y_test, mlp_probs)
-        roc_auc_mlp = auc(fpr_mlp, tpr_mlp)
-
-        #F1 scores
-        xgb_report = classification_report(y_test, xgb_preds, output_dict=True)
-        rf_report = classification_report(y_test, rf_preds, output_dict=True)
-        mlp_report = classification_report(y_test, mlp_preds, output_dict=True)
-
-        f1_xgb = xgb_report['weighted avg']['f1-score']
-        f1_rf = rf_report['weighted avg']['f1-score']
-        f1_mlp = mlp_report['weighted avg']['f1-score']
-
+        tested_on = "Unseen Hives" if by_hive else "Unseen Days"
         plt.figure(figsize=(8, 6))
-        plt.plot(fpr_xgb, tpr_xgb, color='blue', lw=2, label=f'XGBoost (AUC = {roc_auc_xgb:.2f})')
-        plt.plot(fpr_rf, tpr_rf, color='green', lw=2, label=f'Random Forest (AUC = {roc_auc_rf:.2f})')
-        plt.plot(fpr_mlp, tpr_mlp, color='red', lw=2, label=f'MLP (AUC = {roc_auc_mlp:.2f})')
+        for name, label, color in [('XGB', 'XGBoost', 'blue'), ('RF', 'Random Forest', 'green'), ('MLP', 'MLP', 'red')]:
+            false_positives, true_positives, _ = roc_curve(y, heldout[name])
+            plt.plot(false_positives, true_positives, color=color, lw=2, label=f"{label} (AUC = {results[name]['auc']:.2f})")
         plt.plot([0, 1], [0, 1], color='gray', lw=2, linestyle='--', label='Chance')
         plt.xlim([0.0, 1.0])
         plt.ylim([0.0, 1.05])
         plt.xlabel('False Positive Rate')
         plt.ylabel('True Positive Rate')
-        plt.title('Receiver Operating Characteristic (ROC) Curves')
+        plt.title(f'Receiver Operating Characteristic (ROC) Curves: {tested_on}')
         plt.legend(loc="lower right")
         plt.grid(True)
         plt.show(block=False)
@@ -363,40 +437,14 @@ def train_models():
         status_var.set("𓆤  Bee Train ML 𓆤")
         root.update_idletasks()
 
-        cv_msg = ""
-        day_msg = ""
-        for name, result in cv_results.items():
-            cv_msg += f"{name}: {result['scores'].mean():.2f} (+/- {result['scores'].std():.2f})\n"
-            day_msg += f"{name}: {result['day_accuracy']:.2f}\n"
+        for name, label, colors in [('XGB', 'XGBoost', plt.cm.Blues), ('RF', 'Random Forest', plt.cm.Greens), ('MLP', 'MLP', plt.cm.Reds)]:
+            matrix = confusion_matrix(y, heldout[name] >= 0.5, labels=[0, 1])
+            display = ConfusionMatrixDisplay(confusion_matrix=matrix, display_labels=['Cerana', 'Mellifera'])
+            display.plot(cmap=colors)
+            plt.title(f"{label} Confusion Matrix: {tested_on}")
+            plt.show(block=False)
 
-        info_msg = (f"Trained on hourly patterns from {used_days} of {all_days} days.\n\n"
-                f"Test Set Accuracy:\nXGB: {acc_xgb:.2f}\nRF: {acc_rf:.2f}\nMLP: {acc_mlp:.2f}\n\n"
-                f"F1 Scores:\nXGB: {f1_xgb:.2f}\nRF: {f1_rf:.2f}\nMLP: {f1_mlp:.2f}\n\n"
-                f"Cross Validation Accuracy:\n{cv_msg}\n"
-                f"Whole-Day Accuracy ({cv_results['XGB']['hive_days']} held-out hive-days):\n{day_msg}\n"
-                f"Models saved at:\n{xgb_model_path}\n{rf_model_path}\n{mlp_model_path}")
-
-        #CM XGBoost
-        cm_xgb = confusion_matrix(y_test, xgb_preds, labels=[0, 1])
-        disp_xgb = ConfusionMatrixDisplay(confusion_matrix=cm_xgb, display_labels=['Cerana', 'Mellifera'])
-        disp_xgb.plot(cmap=plt.cm.Blues)
-        plt.title("XGBoost Confusion Matrix")
-        plt.show(block=False)
-
-        #CM Random Forest
-        cm_rf = confusion_matrix(y_test, rf_preds, labels=[0, 1])
-        disp_rf = ConfusionMatrixDisplay(confusion_matrix=cm_rf, display_labels=['Cerana', 'Mellifera'])
-        disp_rf.plot(cmap=plt.cm.Greens)
-        plt.title("Random Forest Confusion Matrix")
-        plt.show(block=False)
-
-        #CM MLP
-        cm_mlp = confusion_matrix(y_test, mlp_preds, labels=[0, 1])
-        disp_mlp = ConfusionMatrixDisplay(confusion_matrix=cm_mlp, display_labels=['Cerana', 'Mellifera'])
-        disp_mlp.plot(cmap=plt.cm.Reds)
-        plt.title("MLP Confusion Matrix")
-        plt.show(block=False)
-
+        info_msg = results_message(results, pattern, by_hive) + f"\n\nModels and results saved at:\n{SUMMARY_FOLDER}"
         messagebox.showinfo("Training Results", info_msg)
 
     except Exception as e:
@@ -430,19 +478,21 @@ def predict_with_model(model_path, model_name):
 
         results = []
         partial_day = False
-        for bee_type in sorted(counts['bee type'].unique()):
-            label = f"Bee type {bee_type}: " if bee_type in BEE_NAMES else ""
-            group = pattern[pattern['bee type'] == bee_type]
+        for (bee_type, hive), minutes in counts.groupby(['bee type', 'hive']):
+            group = pattern[(pattern['bee type'] == bee_type) & (pattern['hive'] == hive)]
             if group.empty:
-                results.append(f"{label}Not enough activity recorded")
+                results.append(f"{hive}: Not enough activity recorded")
                 continue
-            mellifera = float(np.mean(model.predict_proba(feature_frame(group))[:, 1]))
+            hourly = group.assign(mellifera=model.predict_proba(feature_frame(group))[:, 1])
+            mellifera = float(hourly.groupby('day')['mellifera'].mean().mean())
             predicted_bee_type = BEE_NAMES[2] if mellifera >= 0.5 else BEE_NAMES[1]
-            results.append(f"{label}{predicted_bee_type} (average probability {max(mellifera, 1 - mellifera):.0%})")
+            results.append(f"{hive}: {predicted_bee_type} (average probability {max(mellifera, 1 - mellifera):.0%})")
             partial_day = partial_day or group['hours_recorded'].min() < FULL_DAY_HOURS
 
         if partial_day:
             results.append(f"\nLess than {FULL_DAY_HOURS} hours were recorded, so this prediction is unreliable.")
+        if not getattr(model, 'tested_on_unseen_hives', False):
+            results.append("\nThis model was not tested on hives it never saw, so it may not work on other hives.")
 
         messagebox.showinfo(f"{model_name} Prediction", "Predicted Bee Type:\n" + "\n".join(results))
         status_var.set("𓆤 Bee Train ML 𓆤")
@@ -475,16 +525,12 @@ def visualize_metrics():
         status_var.set("⏳ Visualizing ⏳")
         root.update_idletasks()
 
-        xgb_probs = xgb_model.predict_proba(X_test)[:, 1]
-        rf_probs = rf_model.predict_proba(X_test)[:, 1]
-        mlp_probs = mlp_model.predict_proba(X_test)[:, 1]
-
         plt.figure(figsize=(12, 6))
 
         ax = plt.gca()
-        CalibrationDisplay.from_predictions(y_test, xgb_probs, n_bins=10, name="XGBoost", ax=ax)
-        CalibrationDisplay.from_predictions(y_test, rf_probs, n_bins=10, name="Random Forest", ax=ax)
-        CalibrationDisplay.from_predictions(y_test, mlp_probs, n_bins=10, name="MLP", ax=ax)
+        CalibrationDisplay.from_predictions(y, heldout['XGB'], n_bins=10, name="XGBoost", ax=ax)
+        CalibrationDisplay.from_predictions(y, heldout['RF'], n_bins=10, name="Random Forest", ax=ax)
+        CalibrationDisplay.from_predictions(y, heldout['MLP'], n_bins=10, name="MLP", ax=ax)
 
         plt.title("Prediction Calibration (Reliability Diagram)")
         plt.grid(True)
@@ -493,7 +539,7 @@ def visualize_metrics():
         #XGB DT
         tree_figure, tree_ax = plt.subplots()
         try:
-            xgb.plot_tree(xgb_model, num_trees=0, ax=tree_ax)
+            xgb.plot_tree(xgb_model, ax=tree_ax)
             plt.title("Extreme Gradient Boost: Decision Tree")
             plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
             plt.show(block=False)
@@ -503,23 +549,23 @@ def visualize_metrics():
 
         #RF PDP
         features = list(range(len(FEATURES)))
-        PartialDependenceDisplay.from_estimator(rf_model, X_train, features=features, feature_names=X_train.columns)
+        PartialDependenceDisplay.from_estimator(rf_model, X, features=features, feature_names=X.columns)
         plt.suptitle("Random Forest: Partial Dependence Plot")
         #Y axis = Model Prediction Probability, straight line = meh
         plt.show(block=False)
 
         #MLP LIME
         explainer = lime_tabular.LimeTabularExplainer(
-            X_train.values,
-            feature_names=X_train.columns,
+            X.values,
+            feature_names=X.columns,
             class_names=['Apis Cerana', 'Apis Mellifera'],
             mode='classification'
         )
-        instance_index = min(100, len(X_test) - 1)
+        instance_index = min(100, len(X) - 1)
         exp = explainer.explain_instance(
-            X_test.values[instance_index],
-            lambda rows: mlp_model.predict_proba(pd.DataFrame(rows, columns=X_train.columns)),
-            num_features=len(X_train.columns)
+            X.values[instance_index],
+            lambda rows: mlp_model.predict_proba(pd.DataFrame(rows, columns=X.columns)),
+            num_features=len(X.columns)
         )
         fig = exp.as_pyplot_figure()
         plt.title("MLP LIME Explanation for Instance {}".format(instance_index))
