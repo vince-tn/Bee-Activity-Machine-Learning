@@ -8,7 +8,7 @@ from tkinter import filedialog, messagebox, PhotoImage
 import xgboost as xgb
 from xgboost import XGBClassifier
 import graphviz
-from sklearn.model_selection import GroupShuffleSplit, GroupKFold, cross_val_score
+from sklearn.model_selection import StratifiedGroupKFold, cross_val_predict
 from sklearn.metrics import accuracy_score, roc_curve, auc
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.neural_network import MLPClassifier
@@ -23,7 +23,11 @@ from sklearn.metrics import confusion_matrix, ConfusionMatrixDisplay
 
 START_HOUR = 6
 END_HOUR = 18
-FEATURES = ['hour', 'total_mean', 'total_median', 'total_std']
+MIN_HOUR_MINUTES = 30
+FULL_DAY_HOURS = 10
+MIN_TRAINING_DAYS = 5
+CV_FOLDS = 5
+FEATURES = ['hour', 'relative_activity']
 BEE_NAMES = {1: "Apis Cerana", 2: "Apis Mellifera"}
 
 SUMMARY_FOLDER = None
@@ -84,15 +88,20 @@ def summarize_minutes(counts):
                   .reset_index())
 
 
-def feature_frame(summary):
-    days = summary['days'] if 'days' in summary.columns else 1
-    features = pd.DataFrame({
-        'hour': summary['hour'],
-        'total_mean': (summary['in_sum'] + summary['out_sum']) / days,
-        'total_median': (summary['in_median'] + summary['out_median']) / 2,
-        'total_std': (summary['in_std'] + summary['out_std']) / 2,
-    })
-    return features[FEATURES].fillna(0).astype(float)
+def hourly_pattern(counts):
+    df = counts.assign(total=counts['In'] + counts['Out'])
+    daily_average = df.groupby(['bee type', 'day'])['total'].transform('mean')
+    df['relative_activity'] = df['total'] / daily_average.replace(0, np.nan)
+    pattern = (df.groupby(['bee type', 'day', 'hour'])
+                 .agg(relative_activity=('relative_activity', 'mean'), minutes=('total', 'size'))
+                 .reset_index())
+    pattern = pattern[pattern['minutes'] >= MIN_HOUR_MINUTES].dropna(subset=['relative_activity'])
+    pattern['hours_recorded'] = pattern.groupby(['bee type', 'day'])['hour'].transform('nunique')
+    return pattern.reset_index(drop=True)
+
+
+def feature_frame(pattern):
+    return pattern[FEATURES].astype(float)
 
 
 def build_models():
@@ -110,30 +119,17 @@ def build_models():
     return {'XGB': xgb_model, 'RF': rf_model, 'MLP': mlp_model}
 
 
-def evaluate_heldout_days(counts, n_splits=5):
-    counts = counts[counts['bee type'].isin([1, 2])]
-    days = counts['day'].unique()
-    if len(days) < 2:
-        return None
-
-    results = {name: {'correct': 0, 'total': 0, 'minute_acc': []} for name in build_models()}
-    for train_idx, test_idx in GroupKFold(n_splits=min(n_splits, len(days))).split(counts, groups=counts['day']):
-        train_summary = summarize_minutes(counts.iloc[train_idx])
-        X = feature_frame(train_summary)
-        y = train_summary['bee type'] - 1
-
-        models = build_models()
-        for model in models.values():
-            model.fit(X, y)
-
-        for (bee_type, day), group in counts.iloc[test_idx].groupby(['bee type', 'day']):
-            X_day = feature_frame(summarize_minutes(group))
-            truth = bee_type - 1
-            for name, model in models.items():
-                predictions = model.predict(X_day)
-                results[name]['minute_acc'].append(float(np.mean(predictions == truth)))
-                results[name]['correct'] += int(int(np.mean(predictions) >= 0.5) == truth)
-                results[name]['total'] += 1
+def cross_validate_days(X, y, hive_days, folds):
+    results = {}
+    for name, model in build_models().items():
+        probabilities = cross_val_predict(model, X, y, cv=folds, method='predict_proba')[:, 1]
+        correct = (probabilities >= 0.5) == (y == 1)
+        daily = pd.DataFrame({'hive_day': hive_days, 'probability': probabilities, 'truth': y}).groupby('hive_day').mean()
+        results[name] = {
+            'scores': np.array([correct.iloc[test_idx].mean() for _, test_idx in folds]),
+            'day_accuracy': float(((daily['probability'] >= 0.5) == (daily['truth'] == 1)).mean()),
+            'hive_days': len(daily),
+        }
     return results
 
 
@@ -192,6 +188,8 @@ def summarize_data():
         messagebox.showinfo("Summarizer", f"Data summarization complete.\n\nSummary files saved at:\n{bee1_file}\n{bee2_file}")
     except Exception as e:
         messagebox.showerror("Summarizer Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 def merge_and_classify_data():
     try:
@@ -243,6 +241,8 @@ def merge_and_classify_data():
 
     except Exception as e:
         messagebox.showerror("Merge & Classify Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 def merge_data():
     try:
@@ -263,35 +263,40 @@ def merge_data():
         root.update_idletasks()
     except Exception as e:
         messagebox.showerror("Merge Data Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 def train_models():
     try:
         global y_test, xgb_preds, rf_preds, mlp_preds, xgb_model, rf_model, mlp_model, X_train, X_test, models_trained
         status_var.set("⏳ Training in Progress ⏳")
         root.update_idletasks()
-        bee1_file = os.path.join(SUMMARY_FOLDER, "cerana_summary.csv")
-        bee2_file = os.path.join(SUMMARY_FOLDER, "mellifera_summary.csv")
+        daily_counts_file = os.path.join(SUMMARY_FOLDER, "daily_counts.csv")
 
-        if not os.path.exists(bee1_file) or not os.path.exists(bee2_file):
-            messagebox.showerror("Training", "Summary CSV files not found. Please run summarization first.")
+        if not os.path.exists(daily_counts_file):
+            messagebox.showerror("Training", "daily_counts.csv not found. Please run Summarize Data on the daily CSV files first.")
             return
 
-        bee1_df = pd.read_csv(bee1_file)
-        bee2_df = pd.read_csv(bee2_file)
+        pattern = hourly_pattern(pd.read_csv(daily_counts_file, dtype={'day': str}))
+        pattern = pattern[pattern['bee type'].isin([1, 2])]
+        all_days = pattern['day'].nunique()
+        pattern = pattern[pattern['hours_recorded'] >= FULL_DAY_HOURS].reset_index(drop=True)
+        used_days = pattern['day'].nunique()
+        days_per_hive = [pattern.loc[pattern['bee type'] == bee_type, 'day'].nunique() for bee_type in (1, 2)]
 
-        bee1_df['label'] = 1
-        bee2_df['label'] = 2
+        if min(days_per_hive) < MIN_TRAINING_DAYS:
+            messagebox.showerror("Training", f"Training needs at least {MIN_TRAINING_DAYS} days per hive with "
+                                 f"{FULL_DAY_HOURS} or more hours recorded.\n\n"
+                                 f"Found: Cerana {days_per_hive[0]}, Mellifera {days_per_hive[1]}.")
+            return
 
-        combined_df = pd.concat([bee1_df, bee2_df], ignore_index=True)
-        if "bee type" in combined_df.columns:
-            combined_df = combined_df.drop(columns=["bee type"])
+        X = feature_frame(pattern)
+        y = pattern['bee type'] - 1
+        hive_days = pattern['bee type'].astype(str) + ":" + pattern['day']
 
-        X = feature_frame(combined_df)
-        y = combined_df['label'] - 1
-        groups = combined_df['hour']
-
-        splitter = GroupShuffleSplit(n_splits=1, test_size=0.2, random_state=42)
-        train_idx, test_idx = next(splitter.split(X, y, groups))
+        splitter = StratifiedGroupKFold(n_splits=CV_FOLDS, shuffle=True, random_state=42)
+        folds = list(splitter.split(X, y, pattern['day']))
+        train_idx, test_idx = folds[0]
         X_train, X_test = X.iloc[train_idx], X.iloc[test_idx]
         y_train, y_test = y.iloc[train_idx], y.iloc[test_idx]
 
@@ -316,10 +321,7 @@ def train_models():
         joblib.dump(rf_model, rf_model_path)
         joblib.dump(mlp_model, mlp_model_path)
 
-        cv = GroupKFold(n_splits=5)
-        scoresxgb = cross_val_score(xgb_model, X, y, cv=cv, groups=groups, scoring='accuracy')
-        scoresrf = cross_val_score(rf_model, X, y, cv=cv, groups=groups, scoring='accuracy')
-        scoresmlp = cross_val_score(mlp_model, X, y, cv=cv, groups=groups, scoring='accuracy')
+        cv_results = cross_validate_days(X, y, hive_days, folds)
 
         xgb_probs = xgb_model.predict_proba(X_test)[:, 1]
         rf_probs = rf_model.predict_proba(X_test)[:, 1]
@@ -357,30 +359,21 @@ def train_models():
         plt.grid(True)
         plt.show(block=False)
 
-        daily_counts_file = os.path.join(SUMMARY_FOLDER, "daily_counts.csv")
-        heldout = None
-        if os.path.exists(daily_counts_file):
-            heldout = evaluate_heldout_days(pd.read_csv(daily_counts_file, dtype={'day': str}))
-        if heldout:
-            total = heldout['XGB']['total']
-            heldout_msg = f"Held-out Day Accuracy ({total} hive-days, each predicted from one day):\n"
-            for name, result in heldout.items():
-                heldout_msg += (f"{name}: {result['correct'] / result['total']:.2f} "
-                                f"(minutes: {np.mean(result['minute_acc']):.2f})\n")
-        else:
-            heldout_msg = "Held-out Day Accuracy:\nNeeds at least 2 days. Run Summarize Data on daily CSV files first.\n"
-
         models_trained = True
         status_var.set("𓆤  Bee Train ML 𓆤")
         root.update_idletasks()
 
-        info_msg = (f"Test Set Accuracy:\nXGB: {acc_xgb:.2f}\nRF: {acc_rf:.2f}\nMLP: {acc_mlp:.2f}\n\n"
+        cv_msg = ""
+        day_msg = ""
+        for name, result in cv_results.items():
+            cv_msg += f"{name}: {result['scores'].mean():.2f} (+/- {result['scores'].std():.2f})\n"
+            day_msg += f"{name}: {result['day_accuracy']:.2f}\n"
+
+        info_msg = (f"Trained on hourly patterns from {used_days} of {all_days} days.\n\n"
+                f"Test Set Accuracy:\nXGB: {acc_xgb:.2f}\nRF: {acc_rf:.2f}\nMLP: {acc_mlp:.2f}\n\n"
                 f"F1 Scores:\nXGB: {f1_xgb:.2f}\nRF: {f1_rf:.2f}\nMLP: {f1_mlp:.2f}\n\n"
-                f"Cross Validation Accuracy:\n"
-                f"XGB: {scoresxgb.mean():.2f} (+/- {scoresxgb.std():.2f})\n"
-                f"RF: {scoresrf.mean():.2f} (+/- {scoresrf.std():.2f})\n"
-                f"MLP: {scoresmlp.mean():.2f} (+/- {scoresmlp.std():.2f})\n\n"
-                f"{heldout_msg}\n"
+                f"Cross Validation Accuracy:\n{cv_msg}\n"
+                f"Whole-Day Accuracy ({cv_results['XGB']['hive_days']} held-out hive-days):\n{day_msg}\n"
                 f"Models saved at:\n{xgb_model_path}\n{rf_model_path}\n{mlp_model_path}")
 
         #CM XGBoost
@@ -408,6 +401,8 @@ def train_models():
 
     except Exception as e:
         messagebox.showerror("Training Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 def predict_with_model(model_path, model_name):
     try:
@@ -426,17 +421,28 @@ def predict_with_model(model_path, model_name):
         root.update_idletasks()
 
         model = joblib.load(model_path)
+        if list(getattr(model, 'feature_names_in_', [])) != FEATURES:
+            messagebox.showerror("Prediction", f"This {model_name} model was trained by an older version. Run Train Models again.")
+            return
+
         counts = minute_counts(load_events([file_path]))
+        pattern = hourly_pattern(counts)
 
         results = []
-        for bee_type, group in counts.groupby('bee type'):
-            X = feature_frame(summarize_minutes(group))
-            predictions = model.predict(X)
-            mellifera_share = float(np.mean(predictions))
-            predicted_bee_type = BEE_NAMES[2] if mellifera_share >= 0.5 else BEE_NAMES[1]
-            agreement = max(mellifera_share, 1 - mellifera_share)
+        partial_day = False
+        for bee_type in sorted(counts['bee type'].unique()):
             label = f"Bee type {bee_type}: " if bee_type in BEE_NAMES else ""
-            results.append(f"{label}{predicted_bee_type} ({agreement:.0%} of minutes)")
+            group = pattern[pattern['bee type'] == bee_type]
+            if group.empty:
+                results.append(f"{label}Not enough activity recorded")
+                continue
+            mellifera = float(np.mean(model.predict_proba(feature_frame(group))[:, 1]))
+            predicted_bee_type = BEE_NAMES[2] if mellifera >= 0.5 else BEE_NAMES[1]
+            results.append(f"{label}{predicted_bee_type} (average probability {max(mellifera, 1 - mellifera):.0%})")
+            partial_day = partial_day or group['hours_recorded'].min() < FULL_DAY_HOURS
+
+        if partial_day:
+            results.append(f"\nLess than {FULL_DAY_HOURS} hours were recorded, so this prediction is unreliable.")
 
         messagebox.showinfo(f"{model_name} Prediction", "Predicted Bee Type:\n" + "\n".join(results))
         status_var.set("𓆤 Bee Train ML 𓆤")
@@ -444,6 +450,8 @@ def predict_with_model(model_path, model_name):
 
     except Exception as e:
         messagebox.showerror(f"{model_name} Prediction Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 def predict_rf():
     rf_model_path = os.path.join(SUMMARY_FOLDER, "rf_model.pkl")
@@ -483,13 +491,18 @@ def visualize_metrics():
         plt.show(block=False)
 
         #XGB DT
-        xgb.plot_tree(xgb_model, num_trees=0)
-        plt.title("Extreme Gradient Boost: Decision Tree")
-        plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
-        plt.show(block=False)
+        tree_figure, tree_ax = plt.subplots()
+        try:
+            xgb.plot_tree(xgb_model, num_trees=0, ax=tree_ax)
+            plt.title("Extreme Gradient Boost: Decision Tree")
+            plt.subplots_adjust(left=0, right=1, top=1, bottom=0)
+            plt.show(block=False)
+        except graphviz.ExecutableNotFound:
+            plt.close(tree_figure)
+            messagebox.showwarning("Visualize Metrics", "The decision tree chart needs Graphviz installed (graphviz.org). Showing the other charts.")
 
         #RF PDP
-        features = [0, 1, 2, 3]
+        features = list(range(len(FEATURES)))
         PartialDependenceDisplay.from_estimator(rf_model, X_train, features=features, feature_names=X_train.columns)
         plt.suptitle("Random Forest: Partial Dependence Plot")
         #Y axis = Model Prediction Probability, straight line = meh
@@ -517,6 +530,8 @@ def visualize_metrics():
 
     except Exception as e:
         messagebox.showerror("Visualization Error", str(e))
+    finally:
+        status_var.set("𓆤 Bee Train ML 𓆤")
 
 
 def main():
